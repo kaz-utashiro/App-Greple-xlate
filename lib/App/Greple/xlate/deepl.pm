@@ -17,6 +17,7 @@ our $lang_from //= 'ORIGINAL';
 our $lang_to   //= 'JA';
 our $auth_key;
 our $method //= 'deepl';
+our $tty    //= '/dev/tty';
 
 my %param = (
     deepl     => { max => 128 * 1024, sub => \&deepl },
@@ -90,14 +91,58 @@ sub _xml_unwrap {
     $text;
 }
 
+sub _deepl_in_path {
+    grep { length && -f "$_/deepl" && -x _ } split /:/, $ENV{PATH} // '';
+}
+
+sub _not_found {
+    "deepl: command not found.\n" .
+    "Install deepl <https://github.com/DeepLcom/deepl-python> with " .
+    "\"pip install deepl\" or \"pipx install deepl\".\n";
+}
+
+##
+## Called when the deepl command fails: figure out why and return a
+## message useful to the user.
+##
+sub diagnose {
+    my($result) = @_;
+    my $stderr = $result->{error} // '';
+    if (! _deepl_in_path()) {
+        return _not_found();
+    }
+    if ($stderr ne '') {
+        $stderr .= "\n" unless $stderr =~ /\n\z/;
+        return "deepl failed:\n$stderr";
+    }
+    my $status = $result->{result} // 0;
+    if (my $signal = $status & 127) {
+        return "deepl failed (signal $signal).\n";
+    }
+    my $exit = $status >> 8;
+    return "deepl failed (exit status $exit).\n";
+}
+
 sub deepl {
     state $deepl = Command::Run->new;
     my $text = shift;
+    ##
+    ## Check PATH before forking: older Command::Run's forked child has
+    ## no exit guard after a failed exec, so reaching that path would
+    ## let the child escape into the caller's code.
+    ##
+    _deepl_in_path() or die _not_found();
     my @tags = _marker_tags($text);
     my @command = deepl_command(@tags);
     my $source = $text;
     $text = _xml_wrap($text) if @tags;
-    my $data = $deepl->command(@command, $text)->update->data;
+    my $result = $deepl->command(@command, $text)
+                       ->run(stderr => 'capture');
+    if ($result->{result} != 0) {
+        die diagnose($result);
+    }
+    print STDERR $result->{error} if $result->{error};
+    my $data = $result->{data};
     @tags ? _xml_unwrap($data, $source) : $data;
 }
 
@@ -110,11 +155,10 @@ sub clipboard {
         "$length characters stored in the clipboard.\n",
         "Translate it to \"$lang_to\" and clip again.\n",
         "Then hit enter: ");
-    if (open my $fh, "/dev/tty" or die) {
-        my $answer = <$fh>;
-    }
+    open my $fh, '<', $tty or die "$tty: $!\n";
+    my $answer = <$fh>;
     my $to = Clipboard->paste;
-    $to = decode('utf8', $to) if not utf8::is_utf8($_);
+    $to = decode('utf8', $to) if defined $to and not utf8::is_utf8($to);
     return $to;
 }
 
